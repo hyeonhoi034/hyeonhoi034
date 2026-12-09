@@ -8,10 +8,10 @@ from aiohttp import web, ClientSession
 ROOMS = {}
 MAX_CLIENTS = 8
 VERSION = '0.22.7'  # Retained wire version for existing deployed clients; song sync adds optional fields
-BUILD_VERSION = '0.18.2'
-# Team clients must use the same shared timing and averaged scoreboard.
-TEAMS_VERSION = 3
+BUILD_VERSION = '0.18.3'
+TEAMS_VERSION = 4
 JUDGES_VERSION = 1
+HANDICAPS_VERSION = 1
 DEFAULT_FFA_JUDGE = 0
 DEFAULT_TEAM_JUDGE = 1
 BOT_MIN_SCORE = 950_000
@@ -167,13 +167,34 @@ def valid_judge(judge):
     return type(judge) is int and 0 <= judge < len(JUDGE_NAMES)
 
 def supports_team_judges(packet):
-    return packet.get('teams_version') == TEAMS_VERSION and packet.get('judges_version') == JUDGES_VERSION
+    return (packet.get('teams_version') == TEAMS_VERSION and
+            packet.get('judges_version') == JUDGES_VERSION and
+            packet.get('handicaps_version') == HANDICAPS_VERSION)
+
+def effective_judge(room, player):
+    if player['bot']:
+        return None
+    override = player.get('handicap_judge')
+    if override is not None:
+        return override
+    if room['mode'] == 'teams':
+        return room.get('team_judge', DEFAULT_TEAM_JUDGE)
+    if room['mode'] == 'versus':
+        if room['versus_stage'] in ('round', 'complete'):
+            return room['versus_judges'][room['versus_index']]
+        return None
+    return player.get('judge')
+
+def clean_song_title(value):
+    return ''.join(c for c in value if c.isprintable()).strip()[:120] if isinstance(value, str) else ''
 
 def room_state(r):
     fields = ('slot', 'nickname', 'score', 'accuracy', 'accuracy_known', 'accuracy_estimated',
               'miss', 'max_combo', 'ready', 'prepared', 'finished', 'team', 'bot')
     def player_row(player):
-        return dict({key: player[key] for key in fields}, judge=player.get('judge'))
+        return dict({key: player[key] for key in fields}, judge=player.get('judge'),
+                    handicap_capable=player.get('handicap_capable', False), handicap_judge=player.get('handicap_judge'),
+                    effective_judge=effective_judge(r, player))
     players = [player_row(p) for p in r['players']]
     result_players = r.get('team_finished_players')
     ranking = sorted(players if result_players is None else
@@ -205,7 +226,8 @@ def room_state(r):
         winner_score = best['score']
         winner = 'TIE' if len(ranking) > 1 and ranking[1]['rank'] == 1 else best['nickname']
     passed, total = chart_clock(r['players'])
-    state = dict(op='state', version=VERSION, judges_version=JUDGES_VERSION, code=r['code'], phase=r['phase'], song=r['song'], revision=r['revision'],
+    state = dict(op='state', version=VERSION, judges_version=JUDGES_VERSION, handicaps_version=HANDICAPS_VERSION,
+                 code=r['code'], phase=r['phase'], song=r['song'], song_title=r.get('song_title', ''), revision=r['revision'],
                  notes_passed=passed, notes_total=total,
                  winner=winner, winner_score=winner_score,
                  players=len(players), max_players=r['max_players'], spectators=len(r['spectators']),
@@ -251,7 +273,7 @@ def clear_score(player):
                   miss=0, max_combo=0, finished=False, progress=-1.0, notes_passed=0, notes_total=0)
     player.pop('target_score', None)
 
-def new_player(room, ws, nickname, bot=False, judge_capable=False):
+def new_player(room, ws, nickname, bot=False, judge_capable=False, handicap_capable=False):
     used_slots = {p['slot'] for p in room['players']}
     slot = next(i for i in range(room['max_players']) if i not in used_slots)
     team = slot % 2
@@ -263,6 +285,8 @@ def new_player(room, ws, nickname, bot=False, judge_capable=False):
     player = dict(ws=ws, slot=slot, nickname=nickname, bot=bot, ready=bot, prepared=bot, team=team)
     if room.get('mode') == 'ffa' and judge_capable:
         player['judge'] = DEFAULT_FFA_JUDGE
+    if not bot and handicap_capable:
+        player['handicap_capable'] = True
     clear_score(player)
     room['players'].append(player)
     return player
@@ -568,9 +592,11 @@ async def start_match(r):
     initialize_bot_targets(r)
     await broadcast(r, room_state(r), dict(op='start_signal', song=r['song'], revision=r['revision'], delay_ms=START_DELAY_MS))
 
-async def reset_round(room, message=None, song=''):
+async def reset_round(room, message=None, song='', song_title=None):
     print(f"[PVP SONG] room={room['code']} revision={room['revision'] + 1} song={song or '(none)'}; invalidate ready/prepared", flush=True)
-    room.update(phase='lobby', song=song, revision=room['revision'] + 1, restart_votes=set())
+    if song_title is None:
+        song_title = room.get('song_title', '') if song == room['song'] else ''
+    room.update(phase='lobby', song=song, song_title=song_title, revision=room['revision'] + 1, restart_votes=set())
     room.pop('team_finished_players', None)
     for player in room['players']:
         clear_score(player)
@@ -590,6 +616,8 @@ async def set_room_judge(room, ws, player, judge, revision):
         message = '팀전 판정은 방장만 변경할 수 있습니다.'
     elif mode == 'ffa' and player.get('judge') is None:
         message = '개인 판정을 설정하려면 개편판이 필요합니다.'
+    elif mode == 'ffa' and player.get('handicap_judge') is not None:
+        message = '방장이 이 참가자의 판정을 지정했습니다.'
     elif room['phase'] != 'lobby' or type(revision) is not int or revision != room['revision']:
         message = '판정은 현재 경기의 준비 단계에서 변경할 수 있습니다.'
     elif not valid_judge(judge):
@@ -604,6 +632,35 @@ async def set_room_judge(room, ws, player, judge, revision):
         await send(ws, dict(op='judge_result', ok=True, revision=room['revision'], message='판정 설정: ' + JUDGE_NAMES[judge]))
         return
     await send(ws, dict(op='judge_result', ok=False, revision=room['revision'], message=message))
+
+async def set_roster_rule(room, ws, op, packet):
+    slot, revision = packet.get('slot'), packet.get('revision')
+    target = next((p for p in room['players'] if p['slot'] == slot), None) if type(slot) is int else None
+    if room['host'] is not ws:
+        message = '방장만 참가자별 설정을 변경할 수 있습니다.'
+    elif room['phase'] != 'lobby' or type(revision) is not int or revision != room['revision']:
+        message = '현재 경기의 대기실에서 변경해 주세요.'
+    elif target is None or packet.get('nickname') != target['nickname']:
+        message = '참가자를 찾을 수 없습니다.'
+    elif op == 'team_set' and (room['mode'] != 'teams' or
+                              type(packet.get('team')) is not int or packet['team'] not in (0, 1)):
+        message = '팀전의 A팀 또는 B팀을 선택해 주세요.'
+    elif op == 'handicap_set' and (target['bot'] or not target.get('handicap_capable')):
+        message = '이 참가자는 개별 판정을 지원하지 않습니다.'
+    elif op == 'handicap_set' and ('judge' not in packet or
+                                  (packet['judge'] is not None and not valid_judge(packet['judge']))):
+        message = '지원하지 않는 판정입니다.'
+    else:
+        if op == 'team_set':
+            field, value, changed_message = 'team', packet['team'], '방장이 팀을 변경했습니다. 다시 준비해 주세요.'
+        else:
+            field, value, changed_message = 'handicap_judge', packet['judge'], '방장이 참가자의 판정을 변경했습니다. 다시 준비해 주세요.'
+        if target.get(field) != value:
+            target[field] = value
+            await reset_round(room, message=changed_message, song=room['song'])
+        await send(ws, dict(op='room_rules_result', ok=True, revision=room['revision'], message=changed_message))
+        return
+    await send(ws, dict(op='room_rules_result', ok=False, revision=room['revision'], message=message))
 
 async def detach_room(ws, room, player):
     """Remove one socket from a match without closing its WebSocket or login."""
@@ -685,7 +742,8 @@ async def websocket(request):
                 name=None; current_token=None
                 await send(ws,dict(op='logged_out',message='Logged out'))
             elif op == 'list_rooms':
-                await send(ws,dict(op='rooms',version=VERSION,teams_version=TEAMS_VERSION,judges_version=JUDGES_VERSION,rooms=[dict(code=r['code'],name=r['name'],players=len(r['players']),max_players=r['max_players'],mode=r['mode']) for r in ROOMS.values() if r['public'] and r['phase']=='lobby']))
+                await send(ws,dict(op='rooms',version=VERSION,teams_version=TEAMS_VERSION,judges_version=JUDGES_VERSION,
+                                   handicaps_version=HANDICAPS_VERSION,rooms=[dict(code=r['code'],name=r['name'],players=len(r['players']),max_players=r['max_players'],mode=r['mode']) for r in ROOMS.values() if r['public'] and r['phase']=='lobby']))
             elif op in ('create','join','spectate') and room is None:
                 if not name:
                     await send(ws,dict(op='error',message='Login first (configure private GitHub profile repository)'));continue
@@ -723,7 +781,9 @@ async def websocket(request):
                     room['members'].add(ws)
                 if op!='spectate':
                     advertised = d.get('judges_version')
-                    player = new_player(room, ws, name, judge_capable=type(advertised) is int and advertised == JUDGES_VERSION)
+                    handicap = d.get('handicaps_version')
+                    player = new_player(room, ws, name, judge_capable=type(advertised) is int and advertised == JUDGES_VERSION,
+                                        handicap_capable=type(handicap) is int and handicap == HANDICAPS_VERSION)
                 else: room['spectators'].add(ws)
                 await send(ws,dict(op='joined',role='host' if room['host'] is ws else ('spectator' if op=='spectate' else 'guest'),code=room['code'],slot=player['slot'] if player else -1))
                 await update_state(room)
@@ -752,6 +812,8 @@ async def websocket(request):
                         await send(ws, dict(op='versus_error', message='버서스 판정은 현재 방장만 변경할 수 있습니다.'))
                 elif op == 'judge_set':
                     await set_room_judge(room, ws, player, d.get('judge'), d.get('revision'))
+                elif op in ('team_set', 'handicap_set'):
+                    await set_roster_rule(room, ws, op, d)
                 elif op == 'versus_ban' and player and room['mode'] == 'versus' and current_round:
                     await versus_apply_ban(room, player, d.get('index'))
                 elif op == 'versus_next' and is_host and room['mode'] == 'versus' and current_round:
@@ -791,7 +853,8 @@ async def websocket(request):
                     elif not current_round:
                         await send(ws, dict(op='error', message='The chart already changed. Select it again if needed'))
                     elif isinstance(song, str) and song.strip() and len(song) <= 200:
-                        await reset_round(room, song=song)
+                        title = clean_song_title(d.get('song_title')) if 'song_title' in d else None
+                        await reset_round(room, song=song, song_title=title)
                     else:
                         await send(ws, dict(op='error', message='Invalid chart name'))
                 elif op=='prepared':
@@ -824,8 +887,8 @@ async def websocket(request):
                     elif not room['song']: reason = 'Host has not selected a chart'
                     elif not current_round: reason = 'Stale song revision'
                     elif d.get('ready') is True and not player['prepared']: reason = 'Chart not prepared/confirmed'
-                    elif (d.get('ready') is True and room['mode'] == 'ffa' and player.get('judge') is not None
-                          and d.get('judge') != player['judge']):
+                    elif (d.get('ready') is True and room['mode'] == 'ffa' and effective_judge(room, player) is not None
+                          and (not valid_judge(d.get('judge')) or d['judge'] != effective_judge(room, player))):
                         reason = '판정 설정을 확인하고 다시 준비해 주세요.'
                     elif d.get('ready') is not True and d.get('ready') is not False: reason = 'Invalid ready flag'
                     accepted = not reason
