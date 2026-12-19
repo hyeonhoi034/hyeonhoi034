@@ -693,6 +693,149 @@ async def detach_room(ws, room, player):
         if room['phase'] == 'lobby':
             await maybe_start(room)
 
+
+# Placement reuses the authenticated PvP socket. The public server source contains
+# no player data. This per-account journal is separate from the login database.
+PLACEMENT_VERSION = 1
+placement_locks = {}
+PLACE_END = {'finished', 'quit', 'exhausted', 'interrupted'}
+PLACE_TIERS = (0, 8000, 8102, 8206, 8315, 8426, 8538, 8651, 8766, 8881, 8998,
+               9113, 9227, 9340, 9452, 9563, 9670, 9754, 9833, 9902, 9959, 10000)
+
+def place_snapshot(book):
+    attempts = book['attempts']
+    a = attempts[-1] if attempts else {}
+    return dict(attempt=a.get('attempt', 0), completed=a.get('completed', 0),
+                reached=a.get('reached', 0), retries=a.get('retries', 0),
+                points=a.get('points', 0), state=a.get('state', 'none'),
+                recent=[{k: item[k] for k in ('attempt','completed','reached','retries','points','state')}
+                        for item in reversed(attempts[-5:])])
+
+def place_apply(book, d, now):
+    """Validate a transition on a freshly loaded journal. Only acknowledged
+    writes advance the client. Playback and score evidence are client-reported."""
+    action, run, seq = d.get('action'), d.get('exam'), d.get('seq')
+    rows = book['attempts']
+    a = rows[-1] if rows else None
+    if action == 'status':
+        return False
+    if not isinstance(run, str) or not re.fullmatch('[0-9a-f]{32}', run) or type(seq) is not int:
+        raise ValueError('request')
+    if a and a['exam'] == run and a['seq'] == seq and a['last'] == d['req']:
+        return False
+    if action == 'begin':
+        count = a['attempt'] if a else 0
+        if seq != 1 or type(d.get('previous')) is not int or d['previous'] != count or any(item['exam'] == run for item in rows):
+            raise ValueError('changed')
+        if a and a['state'] not in PLACE_END:
+            a.update(state='interrupted', closed=now)
+        a = dict(exam=run, attempt=count+1, state='ready', completed=0, reached=0,
+                 retries=0, points=8000, tier=1, stages=[], started=now)
+        rows.append(a)
+    else:
+        if not a or a['exam'] != run or seq != a['seq']+1 or a['state'] in PLACE_END:
+            raise ValueError('changed')
+        stage = d.get('stage')
+        if type(stage) is not int or stage != a['completed']+1 or stage > 12:
+            raise ValueError('stage')
+        if action == 'quit':
+            a['state'] = 'quit'
+        elif action == 'play' and a['state'] == 'ready':
+            pick = d.get('song')
+            if type(pick) is not int or not 3*(stage-1) <= pick < 3*stage:
+                raise ValueError('song')
+            a['stages'].append(dict(stage=stage, song=pick, started=now, retries=0))
+            a.update(reached=stage, state='playing')
+        elif a['state'] != 'playing':
+            raise ValueError('state')
+        elif action == 'retry' and a['retries'] < 3:
+            a['retries'] += 1
+            a['stages'][-1]['retries'] += 1
+        elif action == 'exhausted' and a['retries'] == 3:
+            a['state'] = 'exhausted'
+        elif action == 'confirm':
+            rate, points = d.get('rate'), d.get('points')
+            if type(rate) is not int or not 8000 <= rate <= 10000 or type(points) is not int:
+                raise ValueError('score')
+            total = sum(s['rate'] for s in a['stages'][:-1])+rate+(12-stage)*8000
+            # Game scores use single precision and truncate the mean.
+            if not 8000 <= points <= 10000 or abs(points-total//12)>1:
+                raise ValueError('score')
+            a['stages'][-1].update(rate=rate, confirmed=now)
+            a.update(completed=stage, points=points, tier=max(i for i,v in enumerate(PLACE_TIERS) if points>=v),
+                     state='finished' if stage==12 else 'ready')
+        else:
+            raise ValueError('state')
+    a.update(updated=now, seq=seq, last=d['req'])
+    return True
+
+async def place_store(name, d):
+    import aiohttp
+    from urllib.parse import quote
+    if not AUTH_ON or not safe_name(name):
+        raise RuntimeError('storage')
+    root = 'https://api.github.com/repos/'+GITHUB_REPO
+    base = root+'/contents/placement/v1/'+quote(name, safe='')+'/'
+    headers = {'Authorization': 'Bearer '+GITHUB_TOKEN,'Accept':'application/vnd.github+json','Cache-Control':'no-cache'}
+    async with ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as client:
+        async with client.get(root, allow_redirects=False) as check:
+            if check.status != 200 or (await check.json()).get('private') is not True:
+                raise RuntimeError('private storage required')
+        async def write(path, body, sha=None):
+            blob = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()
+            payload = dict(message='Record placement progress',content=base64.b64encode(blob).decode())
+            if sha: payload['sha'] = sha
+            async with client.put(base+path,json=payload,allow_redirects=False) as response:
+                if response.status in (200,201): return
+                if not sha and response.status in (409,422) and path.startswith('archive-'):
+                    async with client.get(base+path,allow_redirects=False) as old:
+                        if old.status==200 and base64.b64decode((await old.json())['content'])==blob: return
+                raise RuntimeError('write failed')
+        async with client.get(base+'history.json', allow_redirects=False) as response:
+            if response.status == 404:
+                book, sha = dict(nickname=name, format=1, attempts=[]), None
+            elif response.status == 200:
+                doc = await response.json()
+                book, sha = json.loads(base64.b64decode(doc['content'])),doc['sha']
+                if book.get('nickname')!=name or book.get('format')!=1 or not isinstance(book.get('attempts'),list) or not sha:
+                    raise RuntimeError('invalid journal')
+            else: raise RuntimeError('read failed')
+        if place_apply(book,d,int(time.time())):
+            if len(book['attempts'])>100:
+                # Only archive closed, immutable runs. The current run stays in history.
+                old=book['attempts'][:80]
+                await write('archive-%06d.json'%old[0]['attempt'],dict(nickname=name,format=1,attempts=old))
+                book['attempts']=book['attempts'][80:]
+            await write('history.json',book,sha)
+        return place_snapshot(book)
+
+async def placement_packet(ws, name, token, d, in_room):
+    req=d.get('req')
+    if not isinstance(req,str) or not re.fullmatch('[0-9a-f]{32}',req): return
+    result=dict(op='placement_v1',req=req,ok=False)
+    if not name or not token: result['error']='login'
+    elif in_room: result['error']='room'
+    elif d.get('action') not in ('status','begin','play','retry','quit','confirm','exhausted'):
+        result['error']='request'
+    else:
+        try:
+            # Check revocation and resolve the canonical nickname on the server.
+            canonical=await resume_session(token)
+            if not canonical or canonical.casefold()!=name.casefold():
+                result['error']='login'
+            else:
+                lock=placement_locks.setdefault(canonical,asyncio.Lock())
+                async with lock:
+                    state=await place_store(canonical,d)
+                result.update(state,ok=True,player=canonical)
+        except ValueError as exc:
+            code=str(exc)
+            result['error']=code if code in ('request','stage','score','song','state','changed') else 'storage'
+        except Exception:
+            result['error']='storage'
+    await ws.send_str(json.dumps(result,ensure_ascii=False,separators=(',',':')))
+
+
 async def websocket(request):
     ws = web.WebSocketResponse(heartbeat=25, max_msg_size=65536)
     await ws.prepare(request)
@@ -741,6 +884,8 @@ async def websocket(request):
                     continue
                 name=None; current_token=None
                 await send(ws,dict(op='logged_out',message='Logged out'))
+            elif op == 'placement_v1':
+                await placement_packet(ws,name,current_token,d,room is not None)
             elif op == 'list_rooms':
                 await send(ws,dict(op='rooms',version=VERSION,teams_version=TEAMS_VERSION,judges_version=JUDGES_VERSION,
                                    handicaps_version=HANDICAPS_VERSION,rooms=[dict(code=r['code'],name=r['name'],players=len(r['players']),max_players=r['max_players'],mode=r['mode']) for r in ROOMS.values() if r['public'] and r['phase']=='lobby']))
@@ -954,7 +1099,7 @@ async def websocket(request):
             await detach_room(ws, room, player)
     return ws
 
-async def health(request): return web.json_response(dict(service='WJMAX PvP',version=VERSION,build_version=BUILD_VERSION,status='ok',transport='websocket',rooms=len(ROOMS),account_backend='configured' if AUTH_ON else 'not_configured'))
+async def health(request): return web.json_response(dict(service='WJMAX PvP',version=VERSION,build_version=BUILD_VERSION,status='ok',placement_version=PLACEMENT_VERSION,transport='websocket',rooms=len(ROOMS),account_backend='configured' if AUTH_ON else 'not_configured'))
 app=web.Application()
 app.router.add_get('/',health)
 app.router.add_get('/health',health)
