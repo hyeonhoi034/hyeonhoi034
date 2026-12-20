@@ -8,7 +8,8 @@ from aiohttp import web, ClientSession
 ROOMS = {}
 MAX_CLIENTS = 8
 VERSION = '0.22.7'  # Retained wire version for existing deployed clients; song sync adds optional fields
-BUILD_VERSION = '0.18.3'
+BUILD_VERSION = '0.18.4'
+PROFILES_VERSION = 1
 TEAMS_VERSION = 4
 JUDGES_VERSION = 1
 HANDICAPS_VERSION = 1
@@ -188,13 +189,22 @@ def effective_judge(room, player):
 def clean_song_title(value):
     return ''.join(c for c in value if c.isprintable()).strip()[:120] if isinstance(value, str) else ''
 
+def clean_icon(value):
+    # Only identifiers from the shipped ItemBundle. Never accept URLs or images.
+    if isinstance(value, str) and re.fullmatch(r'ITIC[0-9]{4}', value) and 1 <= int(value[4:]) <= 47:
+        return value
+    return ''
+
 def room_state(r):
     fields = ('slot', 'nickname', 'score', 'accuracy', 'accuracy_known', 'accuracy_estimated',
               'miss', 'max_combo', 'ready', 'prepared', 'finished', 'team', 'bot')
     def player_row(player):
-        return dict({key: player[key] for key in fields}, judge=player.get('judge'),
+        row = dict({key: player[key] for key in fields}, judge=player.get('judge'),
                     handicap_capable=player.get('handicap_capable', False), handicap_judge=player.get('handicap_judge'),
                     effective_judge=effective_judge(r, player))
+        if not player['bot'] and r['phase'] == 'lobby':
+            row.update(icon_id=player.get('icon_id', ''), placement_tier=player.get('placement_tier', -1))
+        return row
     players = [player_row(p) for p in r['players']]
     result_players = r.get('team_finished_players')
     ranking = sorted(players if result_players is None else
@@ -705,11 +715,52 @@ PLACE_TIERS = (0, 8000, 8102, 8206, 8315, 8426, 8538, 8651, 8766, 8881, 8998,
 def place_snapshot(book):
     attempts = book['attempts']
     a = attempts[-1] if attempts else {}
-    return dict(attempt=a.get('attempt', 0), completed=a.get('completed', 0),
+    return dict(final_tier=finished_tier(book), attempt=a.get('attempt', 0), completed=a.get('completed', 0),
                 reached=a.get('reached', 0), retries=a.get('retries', 0),
                 points=a.get('points', 0), state=a.get('state', 'none'),
                 recent=[{k: item[k] for k in ('attempt','completed','reached','retries','points','state')}
                         for item in reversed(attempts[-5:])])
+
+def finished_tier(book):
+    for attempt in reversed(book['attempts']):
+        if attempt.get('state') != 'finished' or attempt.get('completed') != 12:
+            continue
+        score = attempt.get('points')
+        if type(score) is int and 8000 <= score <= 10000:
+            return max(i for i, threshold in enumerate(PLACE_TIERS) if score >= threshold)
+    last = book.get('archived_tier', 0)
+    return last if type(last) is int and 0 <= last < len(PLACE_TIERS) else 0
+
+# A placement read must never stall admission, chart preparation or gameplay.
+profile_cache = {}
+profile_tasks = set()
+
+def remember_tier(name, tier):
+    if type(tier) is not int or not 0 <= tier < len(PLACE_TIERS):
+        return
+    if len(profile_cache) >= 512 and name not in profile_cache:
+        profile_cache.pop(next(iter(profile_cache)))
+    profile_cache[name] = (time.monotonic() + 60, tier)
+
+async def load_room_tier(room, player):
+    name = player['nickname']
+    try:
+        # Resolve by the authenticated name only. No placement details in room packets.
+        cached = profile_cache.get(name)
+        if not cached or cached[0] <= time.monotonic():
+            state = await asyncio.wait_for(place_store(name, {'action':'status'}), timeout=10)
+            if profile_cache.get(name) is cached:
+                remember_tier(name, state['final_tier'])
+        if (ROOMS.get(room['code']) is not room or
+                not any(p is player for p in room['players']) or
+                player['ws'] not in room['members'] or name not in profile_cache):
+            return
+        player['placement_tier'] = profile_cache[name][1]
+        if room['phase'] == 'lobby':
+            await update_state(room)
+    except Exception:
+        # Unavailable (-1) differs from a confirmed unplaced account (0).
+        print('Room placement lookup unavailable', flush=True)
 
 def place_apply(book, d, now):
     """Validate a transition on a freshly loaded journal. Only acknowledged
@@ -804,6 +855,7 @@ async def place_store(name, d):
             if len(book['attempts'])>100:
                 # Only archive closed, immutable runs. The current run stays in history.
                 old=book['attempts'][:80]
+                book['archived_tier']=finished_tier(dict(attempts=old, archived_tier=book.get('archived_tier',0)))
                 await write('archive-%06d.json'%old[0]['attempt'],dict(nickname=name,format=1,attempts=old))
                 book['attempts']=book['attempts'][80:]
             await write('history.json',book,sha)
@@ -827,6 +879,7 @@ async def placement_packet(ws, name, token, d, in_room):
                 lock=placement_locks.setdefault(canonical,asyncio.Lock())
                 async with lock:
                     state=await place_store(canonical,d)
+                    remember_tier(canonical, state['final_tier'])
                 result.update(state,ok=True,player=canonical)
         except ValueError as exc:
             code=str(exc)
@@ -929,9 +982,14 @@ async def websocket(request):
                     handicap = d.get('handicaps_version')
                     player = new_player(room, ws, name, judge_capable=type(advertised) is int and advertised == JUDGES_VERSION,
                                         handicap_capable=type(handicap) is int and handicap == HANDICAPS_VERSION)
+                    player['icon_id'] = clean_icon(d.get('icon_id'))
                 else: room['spectators'].add(ws)
                 await send(ws,dict(op='joined',role='host' if room['host'] is ws else ('spectator' if op=='spectate' else 'guest'),code=room['code'],slot=player['slot'] if player else -1))
                 await update_state(room)
+                if player:
+                    task = asyncio.create_task(load_room_tier(room, player))
+                    profile_tasks.add(task)
+                    task.add_done_callback(profile_tasks.discard)
                 if player and room['phase'] == 'lobby' and room['song']:
                     await send(ws,dict(op='prepare_song',song=room['song'],revision=room['revision']))
             elif room is not None:
@@ -1099,7 +1157,7 @@ async def websocket(request):
             await detach_room(ws, room, player)
     return ws
 
-async def health(request): return web.json_response(dict(service='WJMAX PvP',version=VERSION,build_version=BUILD_VERSION,status='ok',placement_version=PLACEMENT_VERSION,transport='websocket',rooms=len(ROOMS),account_backend='configured' if AUTH_ON else 'not_configured'))
+async def health(request): return web.json_response(dict(service='WJMAX PvP',version=VERSION,build_version=BUILD_VERSION,status='ok',placement_version=PLACEMENT_VERSION,profiles_version=PROFILES_VERSION,transport='websocket',rooms=len(ROOMS),account_backend='configured' if AUTH_ON else 'not_configured'))
 app=web.Application()
 app.router.add_get('/',health)
 app.router.add_get('/health',health)
