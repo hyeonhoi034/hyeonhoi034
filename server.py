@@ -712,21 +712,27 @@ PLACE_END = {'finished', 'final_score', 'quit', 'exhausted', 'interrupted'}
 PLACE_TIERS = (0, 8000, 8102, 8206, 8315, 8426, 8538, 8651, 8766, 8881, 8998,
                9113, 9227, 9340, 9452, 9563, 9670, 9754, 9833, 9902, 9959, 10000)
 
+def settled_at_last(attempt):
+    # Older journals used exhausted for every stage. Interpret the stored
+    # stage-11 score without rewriting the attempt or inventing a stage-12 rate.
+    score = attempt.get('points')
+    return (attempt.get('state') in ('final_score', 'exhausted')
+            and attempt.get('completed') == 11 and attempt.get('reached') == 12
+            and attempt.get('retries') == 3 and type(score) is int and 8000 <= score <= 10000)
+
+def place_summary(attempt):
+    summary = {key: attempt.get(key, 0) for key in ('attempt','completed','reached','retries','points')}
+    summary['state'] = 'final_score' if settled_at_last(attempt) else attempt.get('state', 'none')
+    return summary
+
 def place_snapshot(book):
-    attempts = book['attempts']
-    a = attempts[-1] if attempts else {}
-    return dict(final_tier=finished_tier(book), attempt=a.get('attempt', 0), completed=a.get('completed', 0),
-                reached=a.get('reached', 0), retries=a.get('retries', 0),
-                points=a.get('points', 0), state=a.get('state', 'none'),
-                recent=[{k: item[k] for k in ('attempt','completed','reached','retries','points','state')}
-                        for item in reversed(attempts[-5:])])
+    recent = [place_summary(item) for item in reversed(book['attempts'][-5:])]
+    return dict(recent[0] if recent else place_summary({}), final_tier=finished_tier(book), recent=recent)
 
 def finished_tier(book):
     for attempt in reversed(book['attempts']):
         cleared = attempt.get('state') == 'finished' and attempt.get('completed') == 12
-        settled = (attempt.get('state') == 'final_score' and attempt.get('completed') == 11
-                   and attempt.get('reached') == 12 and attempt.get('retries') == 3)
-        if not (cleared or settled):
+        if not (cleared or settled_at_last(attempt)):
             continue
         score = attempt.get('points')
         if type(score) is int and 8000 <= score <= 10000:
@@ -1166,7 +1172,7 @@ async def websocket(request):
             await detach_room(ws, room, player)
     return ws
 
-async def health(request): return web.json_response(dict(service='WJMAX PvP',version=VERSION,build_version=BUILD_VERSION,status='ok',placement_version=PLACEMENT_VERSION,placement_final_policy='keep_11',profiles_version=PROFILES_VERSION,transport='websocket',rooms=len(ROOMS),account_backend='configured' if AUTH_ON else 'not_configured'))
+async def health(request): return web.json_response(dict(service='WJMAX PvP',version=VERSION,build_version=BUILD_VERSION,status='ok',placement_version=PLACEMENT_VERSION,placement_final_policy='keep_11',placement_retroactive=True,profiles_version=PROFILES_VERSION,transport='websocket',rooms=len(ROOMS),account_backend='configured' if AUTH_ON else 'not_configured'))
 app=web.Application()
 app.router.add_get('/',health)
 app.router.add_get('/health',health)
