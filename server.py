@@ -708,7 +708,7 @@ async def detach_room(ws, room, player):
 # no player data. This per-account journal is separate from the login database.
 PLACEMENT_VERSION = 1
 placement_locks = {}
-PLACE_END = {'finished', 'quit', 'exhausted', 'interrupted'}
+PLACE_END = {'finished', 'final_score', 'quit', 'exhausted', 'interrupted'}
 PLACE_TIERS = (0, 8000, 8102, 8206, 8315, 8426, 8538, 8651, 8766, 8881, 8998,
                9113, 9227, 9340, 9452, 9563, 9670, 9754, 9833, 9902, 9959, 10000)
 
@@ -723,7 +723,10 @@ def place_snapshot(book):
 
 def finished_tier(book):
     for attempt in reversed(book['attempts']):
-        if attempt.get('state') != 'finished' or attempt.get('completed') != 12:
+        cleared = attempt.get('state') == 'finished' and attempt.get('completed') == 12
+        settled = (attempt.get('state') == 'final_score' and attempt.get('completed') == 11
+                   and attempt.get('reached') == 12 and attempt.get('retries') == 3)
+        if not (cleared or settled):
             continue
         score = attempt.get('points')
         if type(score) is int and 8000 <= score <= 10000:
@@ -803,7 +806,13 @@ def place_apply(book, d, now):
             a['retries'] += 1
             a['stages'][-1]['retries'] += 1
         elif action == 'exhausted' and a['retries'] == 3:
-            a['state'] = 'exhausted'
+            # Keep the last confirmed score and tier. Do not add a rate or
+            # mark stage 12 cleared when the final attempt ends in game over.
+            if stage == 12 and a['completed'] == 11 and a['reached'] == 12:
+                a['state'] = 'final_score'
+                a['stages'][-1]['failed'] = now
+            else:
+                a['state'] = 'exhausted'
         elif action == 'confirm':
             rate, points = d.get('rate'), d.get('points')
             if type(rate) is not int or not 8000 <= rate <= 10000 or type(points) is not int:
@@ -1157,7 +1166,7 @@ async def websocket(request):
             await detach_room(ws, room, player)
     return ws
 
-async def health(request): return web.json_response(dict(service='WJMAX PvP',version=VERSION,build_version=BUILD_VERSION,status='ok',placement_version=PLACEMENT_VERSION,profiles_version=PROFILES_VERSION,transport='websocket',rooms=len(ROOMS),account_backend='configured' if AUTH_ON else 'not_configured'))
+async def health(request): return web.json_response(dict(service='WJMAX PvP',version=VERSION,build_version=BUILD_VERSION,status='ok',placement_version=PLACEMENT_VERSION,placement_final_policy='keep_11',profiles_version=PROFILES_VERSION,transport='websocket',rooms=len(ROOMS),account_backend='configured' if AUTH_ON else 'not_configured'))
 app=web.Application()
 app.router.add_get('/',health)
 app.router.add_get('/health',health)
